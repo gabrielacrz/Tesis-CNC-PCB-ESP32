@@ -1,0 +1,596 @@
+#include <Arduino.h>
+// =====================================================================
+//  CNC PCB - ESP32 + Node-RED por USB (Serial)  
+//  Node-RED -> ESP32 (comandos)
+//    H            homing Z, X, Y          RX / RY / RZ   homing de un eje
+//    D / A        X+ / X-                 W / S          Y+ / Y-
+//    E / Q        Z+ / Z-
+//    1 / 2 / 3    paso de jog 0.1 / 1 / 10 mm
+//    0            cero de trabajo en X,Y,Z   0XY / 0Z   solo esos ejes
+//    IR0          mueve X,Y al cero de trabajo (Z no se toca)
+//    9 o ?        pide estado     SW   muestra estado de los switches
+//    TESTX / TESTY / TESTZ   mueve ese eje 2 mm y regresa (sin referencia)
+//    AUTO         inicia modo automatico  CONT  continua tras una pausa
+//    FIN          termina modo automatico
+//    STOP o !     paro inmediato
+//    (cualquier otra linea en modo AUTO se interpreta como G-code)
+//  ESP32 -> Node-RED
+//    {"MX":..,"MY":..,"MZ":..,"TX":..,"TY":..,"TZ":..,"RX":0/1,"RY":0/1,"RZ":0/1,"CERO":0/1,"EST":".."}
+//    ok  (linea de G-code terminada) | HOMING_OK | CERO_OK | ERR:texto | MSG:texto
+// =====================================================================
+
+// ================= CONFIGURACION =================
+const float PASOS_POR_MM   = 200.0;
+const long  RETIRO_PASOS   = 10 * 200;   // 1 cm de separacion del switch tras homing
+const long  MARGEN_PASOS   = 200;        // 1 mm minimo al switch (limite suave)
+const long  HOMING_MAX     = 20000;      // 100 mm: si no toca el switch, aborta
+const long  LIBERAR_MAX    = 2000;       // 10 mm: tope para liberar un switch ya pulsado
+const long  EXTRA_LIBERAR  = 400;        // 2 mm extra al liberar un switch
+
+// Tiempos de medio pulso en microsegundos (pulso total = 2 x semi)
+const int   HOMING_SEMI_US = 1200;       // homing
+const int   RETIRO_SEMI_US = 1000;       // retiro tras tocar el switch
+const int   SEMI_MIN_US    = 1000;       // el mas rapido permitido (1000 = 500 pasos/s = 150 mm/min)
+const int   RAMP_PASOS     = 100;        // pasos de aceleracion/frenado (0.5 mm)
+const int   PERIODO_ARRANQUE_US = 5000;  // periodo con que arranca la rampa (200 pasos/s)
+
+const float JOG_MM_MIN     = 120.0;
+const float RAPIDO_MM_MIN  = 150.0;      // G0
+const float VEL_MAX_MM_MIN = 200.0;      // tope (si sube SEMI_MIN_US a menos, sube este tambien)
+const float FEED_DEFECTO   = 60.0;       // si el G-code no trae F
+const int   SWITCH_PRESIONADO = HIGH;    // tus modulos: pulsado = HIGH, reposo = LOW
+
+// dirPositivo:    nivel de DIR de la tecla "+"  (X+=D, Y+=W, Z+=E)
+// dirHaciaSwitch: nivel de DIR que acerca el eje a su switch
+// carreraPasos:   recorrido maximo del lado OPUESTO al switch (AJUSTA LA MAQUINA)
+struct Eje {
+  const char* nombre;
+  int stepPin, dirPin, limitPin;
+  int dirPositivo;
+  int dirHaciaSwitch;
+  long carreraPasos;
+  long pos;           // pasos respecto al origen de maquina
+  long cero;          // cero de trabajo (pasos de maquina)
+  bool ref;           // referenciado
+  bool ceroFijado;    // cero de trabajo fijado
+};
+
+Eje ejes[3] = {
+  {"X", 32, 33, 16, HIGH, LOW, 30000, 0, 0, false, false},   // 150 mm
+  {"Y", 25, 26, 17, HIGH, LOW, 30000, 0, 0, false, false},   // 150 mm
+  {"Z", 27, 14, 18, LOW,  LOW, 10000, 0, 0, false, false},   //  50 mm
+};
+enum { EX = 0, EY = 1, EZ = 2 };
+
+// ================= ESTADO GLOBAL =================
+bool paro = false;
+bool reanudar = false;
+bool ocupado = false;
+bool modoAuto = false;
+bool enPausa = false;
+
+bool  absoluto = true;       // G90 / G91
+int   modalG = 0;            // 0 = G0, 1 = G1
+float feedActual = FEED_DEFECTO;
+float pasoJogMM = 1.0;
+
+String errorMsg = "";
+char   estadoTxt[24] = "LISTO";
+
+// ================= COLAS =================
+template <int N, int L>
+struct Cola {
+  char d[N][L];
+  int h = 0, t = 0, c = 0;
+  bool push(const char* s) {
+    if (c >= N) return false;
+    strncpy(d[t], s, L - 1); d[t][L - 1] = 0;
+    t = (t + 1) % N; c++;
+    return true;
+  }
+  bool pop(char* o) {
+    if (!c) return false;
+    strcpy(o, d[h]);
+    h = (h + 1) % N; c--;
+    return true;
+  }
+  void clear() { h = t = c = 0; }
+};
+Cola<16, 80> gCola;     // lineas de G-code
+Cola<8, 16>  cmdCola;   // comandos manuales
+
+// ================= UTILIDADES =================
+inline bool switchPulsado(const Eje& e) { return digitalRead(e.limitPin) == SWITCH_PRESIONADO; }
+inline int  signoSwitch(const Eje& e) { return (e.dirHaciaSwitch == e.dirPositivo) ? +1 : -1; }
+bool todosRef()  { return ejes[EX].ref && ejes[EY].ref && ejes[EZ].ref; }
+bool todosCero() { return ejes[EX].ceroFijado && ejes[EY].ceroFijado && ejes[EZ].ceroFijado; }
+
+// Limites suaves (pasos de maquina) una vez referenciado
+void limites(const Eje& e, long& mn, long& mx) {
+  long lado = RETIRO_PASOS - MARGEN_PASOS;
+  if (signoSwitch(e) > 0) { mx = lado; mn = -e.carreraPasos; }
+  else                    { mn = -lado; mx = e.carreraPasos; }
+}
+
+// ================= SALIDA HACIA NODE-RED =================
+void enviarEstado() {
+  char b[260];
+  snprintf(b, sizeof(b),
+    "{\"MX\":%.2f,\"MY\":%.2f,\"MZ\":%.2f,\"TX\":%.2f,\"TY\":%.2f,\"TZ\":%.2f,"
+    "\"RX\":%d,\"RY\":%d,\"RZ\":%d,\"CERO\":%d,\"EST\":\"%s\"}",
+    ejes[EX].pos / PASOS_POR_MM, ejes[EY].pos / PASOS_POR_MM, ejes[EZ].pos / PASOS_POR_MM,
+    (ejes[EX].pos - ejes[EX].cero) / PASOS_POR_MM,
+    (ejes[EY].pos - ejes[EY].cero) / PASOS_POR_MM,
+    (ejes[EZ].pos - ejes[EZ].cero) / PASOS_POR_MM,
+    ejes[EX].ref, ejes[EY].ref, ejes[EZ].ref, todosCero(), estadoTxt);
+  Serial.println(b);
+}
+
+void setEstado(const char* s) {
+  strncpy(estadoTxt, s, sizeof(estadoTxt) - 1);
+  estadoTxt[sizeof(estadoTxt) - 1] = 0;
+  enviarEstado();
+}
+
+void fallo() {
+  modoAuto = false; enPausa = false;
+  gCola.clear();
+  if (paro) { paro = false; Serial.println("MSG:Detenido"); setEstado("DETENIDO"); }
+  else { Serial.print("ERR:"); Serial.println(errorMsg); setEstado("ERROR"); }
+}
+
+// ================= ENTRADA DESDE NODE-RED =================
+bool esComando(const char* m) {
+  if (strlen(m) == 1) return true;                       // H 0 1 2 3 9 ? D A W S E Q
+  const char* lista[] = {"STOP", "RX", "RY", "RZ", "AUTO", "FIN", "CONT", "0XY", "0Z", "IR0", "SW",
+                         "TESTX", "TESTY", "TESTZ"};
+  for (auto s : lista) if (strcmp(m, s) == 0) return true;
+  return false;
+}
+
+void recibir(char* m) {
+  int n = strlen(m);
+  while (n > 0 && (m[n - 1] == ' ' || m[n - 1] == '\r' || m[n - 1] == '\n')) m[--n] = 0;
+  while (*m == ' ') m++;
+  if (!*m) return;
+  for (char* p = m; *p; p++) *p = toupper(*p);
+
+  if (strcmp(m, "STOP") == 0 || strcmp(m, "!") == 0) {     // el STOP se atiende siempre
+    paro = true; gCola.clear(); cmdCola.clear();
+    return;
+  }
+  if (enPausa && (strcmp(m, "CONT") == 0 || strcmp(m, "AUTO") == 0)) { reanudar = true; return; }
+
+  if (esComando(m)) {
+    if (ocupado) { Serial.println("ERR:OCUPADO"); return; }
+    if (!cmdCola.push(m)) Serial.println("ERR:cola de comandos llena");
+    return;
+  }
+  // Cualquier otra cosa es una linea de G-code (solo en modo automatico)
+  if (!modoAuto) return;
+  if (!gCola.push(m)) Serial.println("ERR:cola de G-code llena");
+}
+
+void atenderSerial() {
+  static char buf[96];
+  static int n = 0;
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (n > 0) { buf[n] = 0; recibir(buf); n = 0; }
+    } else if (n < (int)sizeof(buf) - 1) {
+      buf[n++] = c;
+    }
+  }
+}
+
+// llama dentro de los movimientos: atiende serial/STOP y reporta posicion
+unsigned long tServicio = 0, tEst = 0;
+void servicio() {
+  unsigned long now = millis();
+  if (now - tServicio < 20) return;
+  tServicio = now;
+  atenderSerial();
+  if (now - tEst > 500) { tEst = now; enviarEstado(); }
+}
+
+// ================= MOVIMIENTO =================
+// Movimiento lineal coordinado de los 3 ejes con rampa de
+// aceleracion y frenado. Pulsos con digitalWrite, como tu codigo manual.
+bool moverLineal(const long destino[3], float feedMMmin) {
+  long n[3]; int sg[3]; long maxN = 0;
+
+  for (int i = 0; i < 3; i++) {
+    long d = destino[i] - ejes[i].pos;
+    sg[i] = d >= 0 ? 1 : -1;
+    n[i] = labs(d);
+    if (n[i] > maxN) maxN = n[i];
+    if (n[i] > 0 && ejes[i].ref) {
+      long mn, mx; limites(ejes[i], mn, mx);
+      if (destino[i] < mn || destino[i] > mx) {
+        errorMsg = String("Fuera de limites en eje ") + ejes[i].nombre;
+        return false;
+      }
+    }
+  }
+  if (maxN == 0) return true;
+
+  float dist = 0;
+  for (int i = 0; i < 3; i++) { float mm = n[i] / PASOS_POR_MM; dist += mm * mm; }
+  dist = sqrtf(dist);
+  if (feedMMmin > VEL_MAX_MM_MIN) feedMMmin = VEL_MAX_MM_MIN;
+  if (feedMMmin < 1) feedMMmin = 1;
+  float periodo = (dist / (feedMMmin / 60.0f)) * 1e6f / maxN;   // us por paso del eje dominante
+  if (periodo < 2 * SEMI_MIN_US) periodo = 2 * SEMI_MIN_US;
+
+  for (int i = 0; i < 3; i++)
+    if (n[i] > 0) digitalWrite(ejes[i].dirPin, sg[i] > 0 ? ejes[i].dirPositivo : !ejes[i].dirPositivo);
+  delayMicroseconds(200);                       // tiempo para que el optoacoplador de DIR cambie
+
+  long acc[3] = {0, 0, 0};
+  for (long s = 0; s < maxN; s++) {
+    bool st[3];
+    for (int i = 0; i < 3; i++) {
+      st[i] = false;
+      if (n[i] == 0) continue;
+      acc[i] += n[i];
+      if (acc[i] >= maxN) { acc[i] -= maxN; st[i] = true; }
+    }
+    if (paro) { errorMsg = "Detenido"; return false; }
+    for (int i = 0; i < 3; i++) {
+      if (st[i] && sg[i] == signoSwitch(ejes[i]) && switchPulsado(ejes[i])) {
+        errorMsg = String("Switch ") + ejes[i].nombre + " activo";
+        return false;
+      }
+    }
+
+    // Rampa: mas lento al inicio y al final del movimiento
+    float per = periodo;
+    long k = (s < (maxN - 1 - s)) ? s : (maxN - 1 - s);
+    if (k < RAMP_PASOS && periodo < PERIODO_ARRANQUE_US)
+      per = periodo + (PERIODO_ARRANQUE_US - periodo) * (float)(RAMP_PASOS - k) / RAMP_PASOS;
+    unsigned long semi = (unsigned long)(per / 2);
+
+    for (int i = 0; i < 3; i++) if (st[i]) digitalWrite(ejes[i].stepPin, HIGH);
+    delayMicroseconds(semi);
+    for (int i = 0; i < 3; i++) if (st[i]) digitalWrite(ejes[i].stepPin, LOW);
+    delayMicroseconds(semi);
+    for (int i = 0; i < 3; i++) if (st[i]) ejes[i].pos += sg[i];
+    servicio();
+  }
+  return true;
+}
+
+// ================= HOMING =================
+bool pasoHoming(const Eje& e, int semi) {
+  digitalWrite(e.stepPin, HIGH); delayMicroseconds(semi);
+  digitalWrite(e.stepPin, LOW);  delayMicroseconds(semi);
+  servicio();
+  if (paro) { errorMsg = "Detenido"; return false; }
+  return true;
+}
+
+bool hacerHoming(int i) {
+  Eje& e = ejes[i];
+  int sw = signoSwitch(e);                       // +1: el switch esta del lado positivo
+  int dirAcercar = e.dirHaciaSwitch;
+  int dirAlejar  = !e.dirHaciaSwitch;
+  e.ref = false; e.ceroFijado = false;
+
+  // 1. Si ya esta pulsado, alejarse hasta liberarlo (con tope)
+  if (switchPulsado(e)) {
+    digitalWrite(e.dirPin, dirAlejar); delayMicroseconds(200);
+    long k = 0;
+    while (switchPulsado(e)) {
+      if (!pasoHoming(e, HOMING_SEMI_US)) return false;
+      if (++k > LIBERAR_MAX) {
+        errorMsg = String("Switch ") + e.nombre + " sigue activo. Revisa polaridad/cableado";
+        return false;
+      }
+    }
+    for (long j = 0; j < EXTRA_LIBERAR; j++) if (!pasoHoming(e, HOMING_SEMI_US)) return false;
+  }
+
+  // 2. Acercarse al switch
+  digitalWrite(e.dirPin, dirAcercar); delayMicroseconds(200);
+  long n = 0;
+  while (!switchPulsado(e)) {
+    if (!pasoHoming(e, HOMING_SEMI_US)) return false;
+    if (++n > HOMING_MAX) {
+      errorMsg = String("Eje ") + e.nombre + " no encontro el switch";
+      return false;
+    }
+  }
+
+  // 3. Retirarse RETIRO_PASOS: ese punto es el origen (0)
+  digitalWrite(e.dirPin, dirAlejar); delayMicroseconds(200);
+  for (long j = 0; j < RETIRO_PASOS; j++) if (!pasoHoming(e, RETIRO_SEMI_US)) return false;
+
+  (void)sw;
+  e.pos = 0; e.cero = 0; e.ref = true;
+  delay(200);
+  return true;
+}
+
+void referenciar(int i) {
+  if (i != EZ && !ejes[EZ].ref) { errorMsg = "Referencia primero el eje Z"; fallo(); return; }
+  ocupado = true; setEstado("REFERENCIANDO");
+  bool ok = hacerHoming(i);
+  ocupado = false;
+  if (ok) {
+    Serial.print("MSG:Eje "); Serial.print(ejes[i].nombre); Serial.println(" referenciado");
+    if (todosRef()) Serial.println("HOMING_OK");
+    setEstado("LISTO");
+  } else fallo();
+}
+
+void secuenciaHoming() {
+  ocupado = true; setEstado("REFERENCIANDO");
+  bool ok = hacerHoming(EZ) && hacerHoming(EX) && hacerHoming(EY);
+  ocupado = false;
+  if (ok) { Serial.println("HOMING_OK"); setEstado("LISTO"); }
+  else fallo();
+}
+
+// ================= JOG =================
+void jog(int idx, int signo) {
+  Eje& e = ejes[idx];
+  if (!e.ref) { Serial.print("ERR:Eje "); Serial.print(e.nombre); Serial.println(" sin referenciar"); return; }
+
+  long destino[3] = {ejes[0].pos, ejes[1].pos, ejes[2].pos};
+  long d = lroundf(pasoJogMM * PASOS_POR_MM) * signo;
+  long obj = e.pos + d;
+  long mn, mx; limites(e, mn, mx);
+  if (obj > mx) obj = mx;
+  if (obj < mn) obj = mn;
+  if (obj == e.pos) {
+    Serial.print("MSG:Limite suave en eje "); Serial.println(e.nombre);
+    return;
+  }
+  destino[idx] = obj;
+
+  ocupado = true; setEstado("MOVIENDO");
+  bool ok = moverLineal(destino, JOG_MM_MIN);
+  ocupado = false;
+  if (ok) setEstado("LISTO"); else fallo();
+}
+
+// Prueba de motor: 2 mm adelante y 2 mm atras, sin necesitar referencia
+void probarMotor(int idx) {
+  Eje& e = ejes[idx];
+  long p0 = e.pos;
+  long d[3] = {ejes[0].pos, ejes[1].pos, ejes[2].pos};
+  ocupado = true; setEstado("MOVIENDO");
+  d[idx] = p0 + 400;
+  bool ok = moverLineal(d, JOG_MM_MIN);
+  if (ok) { delay(300); d[idx] = p0; ok = moverLineal(d, JOG_MM_MIN); }
+  ocupado = false;
+  if (ok) { Serial.println("MSG:Prueba de motor terminada"); setEstado("LISTO"); }
+  else fallo();
+}
+
+void fijarCero(bool x, bool y, bool z) {
+  bool sel[3] = {x, y, z};
+  for (int i = 0; i < 3; i++) if (sel[i]) { ejes[i].cero = ejes[i].pos; ejes[i].ceroFijado = true; }
+  Serial.println("CERO_OK");
+  setEstado("LISTO");
+}
+
+void cambiarPaso(float mm) {
+  pasoJogMM = mm;
+  Serial.print("MSG:Paso de jog "); Serial.print(mm, 1); Serial.println(" mm");
+}
+
+// ================= INTERPRETE DE G-CODE =================
+// Soporta: G0 G1 G4 G17 G21 G40 G49 G54 G64 G80 G90 G91 G94, M0/M6 (pausa),
+//          M2 M3 M4 M5 M7 M8 M9 M30 (se ignoran). Arcos G2/G3 NO.
+bool ejecutarLinea(const char* linea) {
+  char b[80];
+  int k = 0; bool par = false;
+  for (const char* p = linea; *p && k < (int)sizeof(b) - 1; p++) {
+    if (*p == ';') break;
+    if (*p == '(') { par = true; continue; }
+    if (*p == ')') { par = false; continue; }
+    if (par) continue;
+    b[k++] = toupper(*p);
+  }
+  b[k] = 0;
+
+  float g[6]; int ng = 0;
+  float m[4]; int nm = 0;
+  bool tiene[3] = {false, false, false};
+  float val[3] = {0, 0, 0};
+  bool tieneF = false;
+  float f = 0, pv = 0;
+
+  char* p = b;
+  while (*p) {
+    if (isspace(*p)) { p++; continue; }
+    char L = *p; char* fin;
+    float v = strtof(p + 1, &fin);
+    if (fin == p + 1) { errorMsg = String("Linea invalida: ") + linea; return false; }
+    p = fin;
+    switch (L) {
+      case 'G': if (ng < 6) g[ng++] = v; break;
+      case 'M': if (nm < 4) m[nm++] = v; break;
+      case 'X': tiene[0] = true; val[0] = v; break;
+      case 'Y': tiene[1] = true; val[1] = v; break;
+      case 'Z': tiene[2] = true; val[2] = v; break;
+      case 'F': tieneF = true; f = v; break;
+      case 'P': pv = v; break;
+      case 'N': case 'S': case 'T': break;
+      default: errorMsg = String("Codigo no soportado: ") + L; return false;
+    }
+  }
+
+  bool dwell = false, pausar = false;
+  for (int i = 0; i < ng; i++) {
+    int c10 = (int)lroundf(g[i] * 10.0f);
+    switch (c10) {
+      case 0:   modalG = 0; break;                  // G0
+      case 10:  modalG = 1; break;                  // G1
+      case 20: case 30: errorMsg = "Arcos G2/G3 no soportados (genera G-code solo con lineas)"; return false;
+      case 40:  dwell = true; break;                // G4
+      case 170: case 210: case 400: case 490: case 540: case 640: case 800: case 911: case 940: break;
+      case 900: absoluto = true; break;             // G90
+      case 910: absoluto = false; break;            // G91
+      case 200: errorMsg = "Pulgadas (G20) no soportado, usa mm (G21)"; return false;
+      default:  errorMsg = String("G") + String(g[i], 1) + " no soportado"; return false;
+    }
+  }
+  for (int i = 0; i < nm; i++) {
+    int mc = (int)lroundf(m[i]);
+    if (mc == 0 || mc == 6) pausar = true;
+  }
+  if (tieneF && f > 0) feedActual = f;
+
+  if (dwell) {   // G4 P<segundos>
+    unsigned long t0 = millis();
+    while (millis() - t0 < (unsigned long)(pv * 1000.0f)) {
+      atenderSerial();
+      if (paro) { errorMsg = "Detenido"; return false; }
+      delay(5);
+    }
+  }
+
+  if (tiene[0] || tiene[1] || tiene[2]) {
+    long destino[3];
+    for (int i = 0; i < 3; i++) {
+      destino[i] = ejes[i].pos;
+      if (tiene[i]) {
+        long s = lroundf(val[i] * PASOS_POR_MM);
+        destino[i] = absoluto ? ejes[i].cero + s : ejes[i].pos + s;
+      }
+    }
+    if (!moverLineal(destino, modalG == 0 ? RAPIDO_MM_MIN : feedActual)) return false;
+  }
+
+  if (pausar) {
+    enPausa = true; reanudar = false;
+    setEstado("PAUSA");
+    while (!reanudar && !paro) { atenderSerial(); delay(10); }
+    enPausa = false;
+    if (paro) { errorMsg = "Detenido"; return false; }
+    setEstado("AUTO");
+  }
+  return true;
+}
+
+// ================= COMANDOS =================
+void procesarCmd(char* c) {
+  // En modo automatico solo se permiten FIN, consultas y SW
+  if (modoAuto && strcmp(c, "FIN") != 0 && strcmp(c, "9") != 0 &&
+      strcmp(c, "?") != 0 && strcmp(c, "SW") != 0) {
+    Serial.println("ERR:Bloqueado en modo automatico");
+    return;
+  }
+
+  if (strcmp(c, "H") == 0)  { secuenciaHoming(); return; }
+  if (strcmp(c, "RX") == 0) { referenciar(EX); return; }
+  if (strcmp(c, "RY") == 0) { referenciar(EY); return; }
+  if (strcmp(c, "RZ") == 0) { referenciar(EZ); return; }
+
+  if (strcmp(c, "0") == 0)   { fijarCero(true, true, true); return; }
+  if (strcmp(c, "0XY") == 0) { fijarCero(true, true, false); return; }
+  if (strcmp(c, "0Z") == 0)  { fijarCero(false, false, true); return; }
+
+  if (strcmp(c, "1") == 0) { cambiarPaso(0.1); return; }
+  if (strcmp(c, "2") == 0) { cambiarPaso(1.0); return; }
+  if (strcmp(c, "3") == 0) { cambiarPaso(10.0); return; }
+
+  if (strcmp(c, "9") == 0 || strcmp(c, "?") == 0) { enviarEstado(); return; }
+
+  if (strcmp(c, "SW") == 0) {
+    String s = "MSG:Switches ";
+    for (int i = 0; i < 3; i++) {
+      s += ejes[i].nombre; s += digitalRead(ejes[i].limitPin) ? "=HIGH" : "=LOW";
+      s += switchPulsado(ejes[i]) ? "(PULSADO) " : "(libre) ";
+    }
+    Serial.println(s);
+    return;
+  }
+
+  if (strcmp(c, "TESTX") == 0) { probarMotor(EX); return; }
+  if (strcmp(c, "TESTY") == 0) { probarMotor(EY); return; }
+  if (strcmp(c, "TESTZ") == 0) { probarMotor(EZ); return; }
+
+  if (strcmp(c, "D") == 0) { jog(EX, +1); return; }
+  if (strcmp(c, "A") == 0) { jog(EX, -1); return; }
+  if (strcmp(c, "W") == 0) { jog(EY, +1); return; }
+  if (strcmp(c, "S") == 0) { jog(EY, -1); return; }
+  if (strcmp(c, "E") == 0) { jog(EZ, +1); return; }
+  if (strcmp(c, "Q") == 0) { jog(EZ, -1); return; }
+
+  if (strcmp(c, "IR0") == 0) {
+    if (!ejes[EX].ref || !ejes[EY].ref) { Serial.println("ERR:Referencia X e Y primero"); return; }
+    long destino[3] = {ejes[EX].cero, ejes[EY].cero, ejes[EZ].pos};
+    ocupado = true; setEstado("MOVIENDO");
+    bool ok = moverLineal(destino, RAPIDO_MM_MIN);
+    ocupado = false;
+    if (ok) setEstado("LISTO"); else fallo();
+    return;
+  }
+
+  if (strcmp(c, "AUTO") == 0) {
+    for (int i = 0; i < 3; i++) {
+      if (!ejes[i].ref) { errorMsg = String("Falta referenciar el eje ") + ejes[i].nombre; fallo(); return; }
+    }
+    if (!todosCero()) { errorMsg = "Falta fijar el cero de trabajo"; fallo(); return; }
+    modoAuto = true; absoluto = true; modalG = 0; feedActual = FEED_DEFECTO;
+    gCola.clear();
+    setEstado("AUTO");
+    return;
+  }
+
+  if (strcmp(c, "FIN") == 0) {
+    modoAuto = false; gCola.clear();
+    setEstado("TERMINADO");
+    return;
+  }
+
+  if (strcmp(c, "CONT") == 0) return;   // sin pausa activa: se ignora
+
+  Serial.print("ERR:Comando desconocido: "); Serial.println(c);
+}
+
+// ================= SETUP / LOOP =================
+void setup() {
+  Serial.setRxBufferSize(1024);
+  Serial.begin(115200);
+  delay(500);
+
+  // Igual que codigo manual: salidas en LOW al arrancar
+  for (int i = 0; i < 3; i++) {
+    pinMode(ejes[i].stepPin, OUTPUT);
+    pinMode(ejes[i].dirPin, OUTPUT);
+    digitalWrite(ejes[i].stepPin, LOW);
+    digitalWrite(ejes[i].dirPin, LOW);
+    pinMode(ejes[i].limitPin, INPUT);     // sin pull-up: pulsado = HIGH
+  }
+
+  Serial.println("MSG:CNC PCB lista (v2)");
+  enviarEstado();
+}
+
+void loop() {
+  atenderSerial();
+
+  if (paro && !ocupado) fallo();                        // STOP estando en reposo
+  if (!modoAuto && gCola.c > 0) gCola.clear();          // lineas rezagadas tras un STOP
+
+  char buf[80];
+  if (cmdCola.pop(buf)) { procesarCmd(buf); return; }
+
+  if (modoAuto && gCola.pop(buf)) {
+    ocupado = true;
+    bool ok = ejecutarLinea(buf);
+    ocupado = false;
+    if (ok) Serial.println("ok");                       // Node-RED manda la siguiente linea
+    else fallo();
+    enviarEstado();
+    return;
+  }
+
+  static unsigned long tIdle = 0;
+  if (millis() - tIdle > 1000) { tIdle = millis(); enviarEstado(); }
+}
